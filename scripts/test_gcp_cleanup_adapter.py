@@ -77,6 +77,31 @@ class GCPCleanupAdapterTests(unittest.TestCase):
         self.assertEqual(call[2]["Authorization"], f"Bearer {TOKEN}")
         self.assertFalse(call[5])
 
+    def test_pending_compute_operation_is_not_terminal(self):
+        transport = FakeTransport([FakeResponse(200, {"name": "op-1", "status": "PENDING"})])
+        result = adapter(transport).poll_operation(
+            f"compute/projects/{PROJECT}/global/operations/op-1"
+        )
+        self.assertEqual(result.state, "running")
+
+    def test_fleet_operation_without_done_remains_pending(self):
+        operation = f"gkehub-v1/projects/{PROJECT}/locations/global/operations/op-1"
+        transport = FakeTransport([FakeResponse(200, {
+            "name": f"projects/{PROJECT}/locations/global/operations/op-1"
+        })])
+        self.assertEqual(adapter(transport).poll_operation(operation).state, "running")
+
+    def test_fleet_malformed_done_is_rejected(self):
+        operation = f"gkehub-v1/projects/{PROJECT}/locations/global/operations/op-1"
+        for done in (None, 0, 1, "false", "true", [], {}):
+            with self.subTest(done=done):
+                transport = FakeTransport([FakeResponse(200, {
+                    "name": f"projects/{PROJECT}/locations/global/operations/op-1",
+                    "done": done,
+                })])
+                with self.assertRaises(CleanupAdapterError):
+                    adapter(transport).poll_operation(operation)
+
     def test_compute_operation_poll_is_bound_to_project(self):
         transport = FakeTransport([FakeResponse(200, {"name": "op-1", "status": "DONE"})])
         result = adapter(transport).poll_operation(
@@ -166,7 +191,7 @@ class GCPCleanupAdapterTests(unittest.TestCase):
             "active%2Freport.json@7"
         )
         transport = FakeTransport([
-            FakeResponse(200, {"projectId": PROJECT, "projectNumber": "123456789"}),
+            FakeResponse(200, {"projectId": PROJECT, "name": "projects/123456789"}),
             FakeResponse(200, {
                 "name": f"{RUN}-objects",
                 "projectNumber": "123456789",
@@ -201,13 +226,30 @@ class GCPCleanupAdapterTests(unittest.TestCase):
             ],
         )
 
+    def test_storage_cleanup_requires_a_v3_project_name_before_deletion(self):
+        resource_id = (f"projects/{PROJECT}/buckets/{RUN}-objects/objects/"
+                       "active%2Freport.json@live")
+        for name in (None, 123, f"projects/{PROJECT}", "projects/0123",
+                     "folders/123", "projects/123/extra", "projects/123\n"):
+            with self.subTest(name=name):
+                transport = FakeTransport([FakeResponse(200, {
+                    "projectId": PROJECT, "name": name,
+                    "projectNumber": "123456789",
+                })])
+                with self.assertRaises(CleanupAdapterError):
+                    adapter(transport).submit(
+                        "delete", "gcp.storage.object", resource_id, {}
+                    )
+                self.assertEqual(len(transport.calls), 1)
+                self.assertEqual(transport.calls[0][0], "GET")
+
     def test_storage_live_delete_uses_generation_precondition(self):
         resource_id = (
             f"projects/{PROJECT}/buckets/{RUN}-objects/objects/"
             "active%2Freport.json@live"
         )
         transport = FakeTransport([
-            FakeResponse(200, {"projectId": PROJECT, "projectNumber": 123456789}),
+            FakeResponse(200, {"projectId": PROJECT, "name": "projects/123456789"}),
             FakeResponse(200, {
                 "name": f"{RUN}-objects",
                 "projectNumber": "123456789",
@@ -238,7 +280,7 @@ class GCPCleanupAdapterTests(unittest.TestCase):
             "active%2Freport.json@7"
         )
         transport = FakeTransport([
-            FakeResponse(200, {"projectId": PROJECT, "projectNumber": "123456789"}),
+            FakeResponse(200, {"projectId": PROJECT, "name": "projects/123456789"}),
             FakeResponse(200, {
                 "name": f"{RUN}-objects",
                 "projectNumber": "123456789",
@@ -258,7 +300,7 @@ class GCPCleanupAdapterTests(unittest.TestCase):
             f"projects/{PROJECT}/buckets/{RUN}-objects/objects/report.json@live"
         )
         transport = FakeTransport([
-            FakeResponse(200, {"projectId": PROJECT, "projectNumber": "123456789"}),
+            FakeResponse(200, {"projectId": PROJECT, "name": "projects/123456789"}),
             FakeResponse(200, {
                 "name": f"{RUN}-objects",
                 "projectNumber": "123456789",
@@ -280,7 +322,7 @@ class GCPCleanupAdapterTests(unittest.TestCase):
             f"projects/{PROJECT}/buckets/{RUN}-objects/objects/report.json@4"
         )
         transport = FakeTransport([
-            FakeResponse(200, {"projectId": PROJECT, "projectNumber": "123456789"}),
+            FakeResponse(200, {"projectId": PROJECT, "name": "projects/123456789"}),
             FakeResponse(200, {
                 "name": f"{RUN}-objects",
                 "projectNumber": "987654321",
@@ -296,7 +338,7 @@ class GCPCleanupAdapterTests(unittest.TestCase):
             f"projects/{PROJECT}/buckets/{RUN}-objects/objects/report.json@4"
         )
         transport = FakeTransport([
-            FakeResponse(200, {"projectId": PROJECT, "projectNumber": "123456789"}),
+            FakeResponse(200, {"projectId": PROJECT, "name": "projects/123456789"}),
             FakeResponse(200, {
                 "name": f"{RUN}-objects",
                 "projectNumber": "123456789",

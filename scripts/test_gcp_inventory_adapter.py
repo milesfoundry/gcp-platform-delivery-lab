@@ -67,6 +67,53 @@ class FakeTransport:
 
 
 class GCPInventoryAdapterTests(unittest.TestCase):
+    def test_provider_numeric_id_does_not_hide_run_owned_cleanup_target(self):
+        from datetime import datetime, timedelta, timezone
+        from independent_auditor import register_discovered_workload_resources
+        from run_ledger import RunLedger
+        from test_run_ledger import (
+            FakeObjectStore, advance_ledger_to_provisioning, current_intent,
+        )
+
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        manifest = current_intent()
+        run_id = manifest["run_id"]
+        resource_id = ("https://compute.googleapis.com/compute/v1/projects/"
+                       f"{PROJECT}/global/networks/{run_id}-recovered")
+
+        def handler(url, params):
+            if url.endswith("/global/networks"):
+                return {"items": [{"id": "123456789", "selfLink": resource_id}]}
+            return FakeTransport.empty_inventory(url, params)
+
+        ledger = RunLedger(FakeObjectStore(), clock=lambda: now)
+        snapshot = ledger.create(manifest)
+        snapshot = ledger.acquire_lease(
+            run_id, expected_generation=snapshot.generation, owner="launcher", now=now
+        )
+        snapshot = advance_ledger_to_provisioning(ledger, snapshot, now)
+        for index, state in enumerate(("ready", "teardown_requested", "cleaning")):
+            candidate = deepcopy(snapshot.manifest)
+            candidate["state"] = state
+            snapshot = ledger.replace(
+                run_id, expected_generation=snapshot.generation,
+                lease_owner="launcher", manifest=candidate,
+                now=now + timedelta(seconds=10 + index),
+            )
+        ledger.release_lease(
+            run_id, expected_generation=snapshot.generation, owner="launcher",
+            now=now + timedelta(seconds=20),
+        )
+        result = register_discovered_workload_resources(
+            ledger, run_id,
+            GCPInventoryAdapter(FakeTransport(handler), access_token="test-token"),
+            expected_auditor_email="independent-reader@example.com",
+            now=now + timedelta(seconds=30),
+        )
+        self.assertEqual(result.registered_count, 1)
+        self.assertEqual(result.unregistered_count, 0)
+        self.assertEqual(result.snapshot.manifest["resources"][0]["id"], resource_id)
+
     def test_complete_empty_snapshot_covers_exact_auditor_surface_set(self):
         manifest = intent()
         transport = FakeTransport()

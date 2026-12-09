@@ -542,7 +542,14 @@ class GCPInventoryAdapter:
                 "response_sha256": collection.response_sha256,
             }
             for item in collection.resources:
-                resource_id = item.get("id") or _canonical_resource_id(item)
+                # Only locally synthesized inventories use our canonical `id`.
+                # Provider `id` fields may be numeric incarnation identifiers.
+                resource_id = (
+                    item["id"] if surface in {
+                        "compute.router_nats", "container.clusters", "container.node_pools",
+                        "storage.objects", "storage.object_versions"
+                    } else _canonical_resource_id(item)
+                )
                 normalized.append({
                     "surface": surface,
                     "project_id": project_id,

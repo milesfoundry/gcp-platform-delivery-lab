@@ -458,7 +458,7 @@ class GCPProjectLifecycleAdapter:
         if payload.get("error"):
             return ProviderReceipt("failed", _digest(payload))
         name = payload.get("name")
-        if payload.get("done") is True:
+        if payload.get("done", False) is True:
             if host == RESOURCE_MANAGER and operation_kind == "create":
                 self._validate_created_project(payload.get("response"))
             if operation_kind == "delete":
@@ -467,7 +467,7 @@ class GCPProjectLifecycleAdapter:
                 )
                 return self._inspect_project_deletion(accepted_name)
             return ProviderReceipt("succeeded", _digest(payload))
-        if payload.get("done") is not False or not isinstance(name, str):
+        if payload.get("done", False) is not False or not isinstance(name, str):
             raise ProjectLifecycleError("provider returned malformed long-running operation")
         if not name.startswith("operations/"):
             raise ProjectLifecycleError("provider operation name is not canonical")
@@ -495,9 +495,9 @@ class GCPProjectLifecycleAdapter:
     ) -> ProviderReceipt:
         if payload.get("error"):
             return ProviderReceipt("failed", _digest(payload), operation_name)
-        if payload.get("done") is False:
+        if payload.get("done", False) is False:
             return ProviderReceipt("running", _digest(payload), operation_name)
-        if payload.get("done") is not True:
+        if payload.get("done", False) is not True:
             raise ProjectLifecycleError("provider operation has no terminal state")
         if host == RESOURCE_MANAGER and operation_kind == "create":
             self._validate_created_project(payload.get("response"))

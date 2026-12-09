@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import re
 from typing import Callable, Protocol
 from urllib.parse import quote, urlsplit
 
@@ -254,12 +255,14 @@ def capture_run_project_snapshot(
         raise ClosureCollectionError(
             "pre-deletion project lookup did not match the run"
         )
-    project_number_raw = project_body.get("projectNumber")
-    project_number = str(project_number_raw)
-    if not project_number.isdigit() or project_number.startswith("0"):
-        raise ClosureCollectionError(
-            "project lookup returned an invalid project number"
-        )
+    project_name = project_body.get("name")
+    match = re.fullmatch(
+        r"projects/([1-9][0-9]{0,19})",
+        project_name if isinstance(project_name, str) else "",
+    )
+    if match is None:
+        raise ClosureCollectionError("project lookup returned an invalid project name")
+    project_number = match[1]
 
     service_url = _url(
         "serviceusage.googleapis.com",

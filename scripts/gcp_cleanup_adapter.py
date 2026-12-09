@@ -508,14 +508,14 @@ class GCPCleanupAdapter:
             or project.get("projectId") != self._project_id
         ):
             raise CleanupAdapterError("Storage target project lookup failed")
-        project_number = project.get("projectNumber")
-        if (
-            isinstance(project_number, bool)
-            or not isinstance(project_number, (str, int))
-            or not str(project_number).isdigit()
-            or str(project_number).startswith("0")
-        ):
-            raise CleanupAdapterError("Storage target project number is malformed")
+        project_name = project.get("name")
+        match = re.fullmatch(
+            r"projects/([1-9][0-9]{0,19})",
+            project_name if isinstance(project_name, str) else "",
+        )
+        if match is None:
+            raise CleanupAdapterError("Storage target project name is malformed")
+        project_number = match[1]
         response, bucket = self._send(
             "GET", "storage.googleapis.com", f"/storage/v1/b/{bucket_name}"
         )
@@ -638,10 +638,13 @@ class GCPCleanupAdapter:
                 "failed", _fingerprint(payload), operation_name
             )
         status = payload.get("status")
-        done = payload.get("done")
+        done = (
+            payload.get("done", False) if host == "gkehub.googleapis.com"
+            else payload.get("done")
+        )
         if status == "DONE" or done is True:
             return ProviderReceipt("succeeded", _fingerprint(payload), operation_name)
-        if status == "RUNNING" or done is False:
+        if status in {"PENDING", "RUNNING"} or done is False:
             name = operation_name or GCPCleanupAdapter._normalized_operation_name(
                 host, payload, api_version=api_version
             )

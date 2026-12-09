@@ -70,7 +70,7 @@ def routes_for(manifest):
             account_response(project_id, enabled=False),
         ],
         f"https://cloudresourcemanager.googleapis.com/v3/projects/{project_id}": [
-            FakeResponse(200, {"projectId": project_id, "projectNumber": "123456789"}),
+            FakeResponse(200, {"projectId": project_id, "name": "projects/123456789"}),
             FakeResponse(404, {"error": {"code": 404, "status": "NOT_FOUND"}})
         ],
         "https://serviceusage.googleapis.com/v1/projects/123456789/services": [
@@ -155,6 +155,22 @@ def project_snapshot(manifest):
 
 
 class GcpClosureAdapterTests(unittest.TestCase):
+    def test_snapshot_requires_v3_project_name_before_inventory_reads(self):
+        manifest = closure_ready_manifest()
+        project_id = manifest["scope"]["project_id"]
+        url = f"https://cloudresourcemanager.googleapis.com/v3/projects/{project_id}"
+        for name in (None, 123, f"projects/{project_id}", "projects/0123",
+                     "folders/123", "projects/123/extra", "projects/123\n"):
+            with self.subTest(name=name):
+                routes = routes_for(manifest)
+                routes[url][0].body.update(
+                    name=name, projectNumber="123456789"
+                )
+                transport = FakeTransport(routes)
+                with self.assertRaises(ClosureCollectionError):
+                    capture_run_project_snapshot(transport, project_id, "test-token")
+                self.assertEqual(len(transport.calls), 1)
+
     def test_predeletion_snapshot_binds_project_number_and_paginates_enabled_apis(self):
         manifest = closure_ready_manifest()
         routes = routes_for(manifest)

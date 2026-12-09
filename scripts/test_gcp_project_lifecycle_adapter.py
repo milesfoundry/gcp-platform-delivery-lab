@@ -108,6 +108,32 @@ def expected_project():
 
 
 class GCPProjectLifecycleAdapterTests(unittest.TestCase):
+    def test_omitted_done_is_pending_on_submit_and_poll(self):
+        transport = FakeTransport([
+            FakeResponse(200, {"name": "operations/pc.123"}),
+            FakeResponse(200, {"name": "operations/pc.123"}),
+        ])
+        provider = adapter(transport)
+        result = provider.submit("create", PROJECT_TYPE, f"projects/{PROJECT}", {
+            "project_id": PROJECT, "display_name": RUN, "parent": PARENT,
+            "labels": {"lab_run_id": RUN},
+        })
+        self.assertEqual(result.state, "running")
+        self.assertEqual(provider.poll_operation(result.operation_name).state, "running")
+        self.assertEqual([call[0] for call in transport.calls], ["POST", "GET"])
+
+    def test_malformed_done_is_not_pending_or_success(self):
+        for done in (None, 0, 1, "false", "true", [], {}):
+            with self.subTest(done=done):
+                provider = adapter(FakeTransport([
+                    FakeResponse(200, {"name": "operations/pc.123", "done": done})
+                ]))
+                with self.assertRaises(ProjectLifecycleError):
+                    provider.submit("create", PROJECT_TYPE, f"projects/{PROJECT}", {
+                        "project_id": PROJECT, "display_name": RUN, "parent": PARENT,
+                        "labels": {"lab_run_id": RUN},
+                    })
+
     def test_create_project_is_scoped_and_records_async_operation(self):
         transport = FakeTransport([
             FakeResponse(200, {"name": "operations/pc.123", "done": False})
