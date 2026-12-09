@@ -167,12 +167,15 @@ class GCPFinancePreflight:
             or labels.get("lab_run_id") != manifest["run_id"]
         ):
             raise FinancePreflightError("run project identity does not match the registered intent")
-        project_number = project.get("projectNumber")
-        if (
-            not isinstance(project_number, str)
-            or re.fullmatch(r"[0-9]{1,20}", project_number) is None
-        ):
-            raise FinancePreflightError("Google did not return a valid project number")
+        # Resource Manager v3 encodes the numeric ID in the resource name.
+        project_name = project.get("name")
+        match = re.fullmatch(
+            r"projects/([1-9][0-9]{0,19})",
+            project_name if isinstance(project_name, str) else "",
+        )
+        if match is None:
+            raise FinancePreflightError("Google did not return a valid project name")
+        project_number = match[1]
 
         billing_status, billing = self._get(
             "cloudbilling.googleapis.com",
