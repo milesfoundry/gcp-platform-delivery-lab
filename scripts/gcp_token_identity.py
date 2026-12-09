@@ -159,8 +159,10 @@ class CloudRunServiceAccountTokenSource:
             service_account_email="default",
             scopes=["https://www.googleapis.com/auth/cloud-platform"],
         )
+        # The pinned SDK eagerly reads service-account metadata when given a
+        # request here. Refresh receives the explicit request when first used.
         identity_credentials = IDTokenCredentials(
-            request=request,
+            request=None,
             target_audience=audience,
             use_metadata_identity_endpoint=True,
         )
