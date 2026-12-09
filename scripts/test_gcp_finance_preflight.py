@@ -98,7 +98,7 @@ def make_budget(manifest, *, project_number="123456789012"):
 def make_preflight(manifest, *, budgets=None, project=None, identity=None):
     project = project or {
         "projectId": manifest["scope"]["project_id"],
-        "projectNumber": "123456789012",
+        "name": "projects/123456789012",
         "displayName": manifest["run_id"],
         "parent": manifest["scope"]["parent"],
         "state": "ACTIVE",
@@ -146,6 +146,21 @@ class FinancePreflightTests(unittest.TestCase):
         self.assertTrue(proof["budget_response_sha256"])
         self.assertEqual(len(preflight._transport.calls), 4)
         self.assertTrue(all(call[0] == "GET" for call in preflight._transport.calls))
+
+    def test_v3_project_name_is_required_before_billing_reads(self):
+        manifest = make_manifest()
+        for name in (None, 123, "projects/sample-lab-123", "projects/0123",
+                     "folders/123", "projects/123/extra", "projects/123\n"):
+            with self.subTest(name=name):
+                preflight = make_preflight(manifest)
+                url = ("https://cloudresourcemanager.googleapis.com/v3/projects/"
+                       + manifest["scope"]["project_id"])
+                project = preflight._transport.routes[url]._payload
+                project["name"] = name
+                project["projectNumber"] = "123456789012"  # No v1-field fallback.
+                with self.assertRaises(FinancePreflightError):
+                    preflight.verify_project_budget(manifest, observed_at=NOW)
+                self.assertEqual(len(preflight._transport.calls), 1)
 
     def test_missing_project_budget_pauses_without_mutation(self):
         manifest = make_manifest()
@@ -236,7 +251,7 @@ class FinancePreflightTests(unittest.TestCase):
         manifest = make_manifest()
         project = {
             "projectId": "different-project",
-            "projectNumber": "123456789012",
+            "name": "projects/123456789012",
             "displayName": manifest["run_id"],
             "parent": manifest["scope"]["parent"],
             "state": "ACTIVE",

@@ -125,7 +125,7 @@ def response_set():
     return manifest, [
         FakeResponse(payload=reaper_sa),
         FakeResponse(payload=scheduler_sa),
-        FakeResponse(payload={"projectId": PROJECT, "projectNumber": "123456789"}),
+        FakeResponse(payload={"projectId": PROJECT, "name": "projects/123456789"}),
         FakeResponse(payload={
             "name": BUCKET, "projectNumber": "123456789",
             "iamConfiguration": {
@@ -169,6 +169,20 @@ class GCPRecoveryControlVerifierTests(unittest.TestCase):
         self.assertTrue(all(call["method"] == "GET" for call in transport.calls))
         self.assertTrue(all(call["body"] is None for call in transport.calls))
         self.assertTrue(all(call["allow_redirects"] is False for call in transport.calls))
+
+    def test_v3_project_name_is_required_before_bucket_reads(self):
+        for name in (None, 123, "projects/recovery-lab-456", "projects/0123",
+                     "folders/123", "projects/123/extra", "projects/123\n"):
+            with self.subTest(name=name):
+                manifest, responses = response_set()
+                responses[2].payload["name"] = name
+                responses[2].payload["projectNumber"] = "123456789"
+                transport = FakeTransport(responses)
+                with self.assertRaises(RecoveryControlVerificationError):
+                    GCPRecoveryControlVerifier(
+                        transport, FakeTokenSource(), manifest
+                    ).verify()
+                self.assertEqual(len(transport.calls), 3)
 
     def test_paused_scheduler_fails_closed(self):
         manifest, responses = response_set()

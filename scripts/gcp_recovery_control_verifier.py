@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import re
 from urllib.parse import quote, urlencode
 
 from run_contract import ContractError, validate_intent
@@ -295,13 +296,16 @@ class GCPRecoveryControlVerifier:
             "cloudresourcemanager.googleapis.com",
             f"/v3/projects/{quote(self._project, safe='')}",
         )
+        project_name = result.payload.get("name")
+        match = re.fullmatch(
+            r"projects/([1-9][0-9]{0,19})",
+            project_name if isinstance(project_name, str) else "",
+        )
         self._require(
-            result.payload.get("projectId") == self._project
-            and isinstance(result.payload.get("projectNumber"), str)
-            and result.payload["projectNumber"].isdigit(),
+            result.payload.get("projectId") == self._project and match is not None,
             "recovery project metadata does not match the run intent",
         )
-        return result.payload["projectNumber"]
+        return match[1]
 
     def _get(self, host: str, path: str, *, params: dict | None = None, allow_not_found: bool = False) -> _Read:
         allowed_hosts = {
