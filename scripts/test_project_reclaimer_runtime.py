@@ -1,6 +1,8 @@
 """Runtime composition tests for one GCS and provider caller identity."""
 
 import inspect
+import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -97,6 +99,61 @@ class ProjectReclaimerRuntimeTests(unittest.TestCase):
         _assert_call_binds(make_store, GcsObjectStore.__init__)
         _assert_call_binds(make_provider, GCPProjectLifecycleAdapter.__init__)
         _assert_call_binds(make_controller, RecoveryController.__init__)
+
+    def test_metadata_source_defers_sdk_requests_until_token_refresh(self):
+        calls = []
+        email = "janitor@recovery-project.iam.gserviceaccount.com"
+        subject = "12345678901234567890"
+        audience = "portfolio-reclaimer-v1"
+
+        def request(phase):
+            calls.append(phase)
+
+        class AccessCredentials:
+            service_account_email = email
+            token = None
+
+            def __init__(self, **kwargs):
+                pass
+
+            def refresh(self, active_request):
+                active_request("access-refresh")
+                self.token = "api-token"
+
+        class IdentityCredentials:
+            token = None
+
+            def __init__(self, request, **kwargs):
+                # google-auth2.62.0 performs this read if request is supplied.
+                if request is not None:
+                    request("constructor-metadata-read")
+
+            def refresh(self, active_request):
+                active_request("identity-refresh")
+                self.token = "identity-token"
+
+        claims = {
+            "iss": "https://accounts.google.com", "aud": audience,
+            "email": email, "email_verified": True,
+            "sub": subject, "azp": subject, "exp": 4_000_000_000,
+        }
+        modules = {
+            "google.auth.compute_engine": SimpleNamespace(
+                Credentials=AccessCredentials, IDTokenCredentials=IdentityCredentials
+            ),
+            "google.oauth2": SimpleNamespace(
+                id_token=SimpleNamespace(verify_token=lambda *a, **kw: claims)
+            ),
+        }
+        with patch.dict(sys.modules, modules):
+            source = CloudRunServiceAccountTokenSource.from_metadata_server(
+                request=request, expected_email=email,
+                expected_subject=subject, audience=audience,
+            )
+            self.assertEqual(calls, [])
+            token = source.access_token()
+            self.assertEqual(calls, ["access-refresh", "identity-refresh"])
+            self.assertEqual(source.verify_principal(token).email, email)
 
     def test_cloud_run_runtime_constructs_one_metadata_identity_source(self):
         config = ProjectReclaimerConfig(
