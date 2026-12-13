@@ -27,6 +27,7 @@ from run_contract import (
     MAX_OPERATION_ATTEMPTS,
     RETIREMENT_PRINCIPAL_ID,
     RUN_ID,
+    is_launcher_lease,
     janitor_lease_principal,
     _audit_summary,
     next_state,
@@ -42,7 +43,7 @@ MAX_EVENTS = 1024
 MAX_LEASE = timedelta(minutes=5)
 MIN_LEASE = timedelta(seconds=15)
 OWNER = re.compile(
-    r"^(?:launcher|reaper|operator:[a-z0-9._-]{1,64}|janitor:google-service-account-[0-9]{1,30}:[a-z0-9-]{1,63}|auditor:"
+    r"^(?:launcher(?::[0-9a-f]{32})?|reaper|operator:[a-z0-9._-]{1,64}|janitor:google-service-account-[0-9]{1,30}:[a-z0-9-]{1,63}|auditor:"
     r"google-user-[A-Za-z0-9._~-]{1,255})$"
 )
 EVENT_TYPES = frozenset(
@@ -537,7 +538,7 @@ class RunLedger:
                 raise LedgerConflict(
                     "budget verification receipts require the finance preflight operation"
                 )
-            if lease_owner != "launcher":
+            if not is_launcher_lease(lease_owner):
                 raise LedgerConflict("budget verification receipt requires the launcher lease")
             if appended["manifest_generation"] != current.generation:
                 raise LedgerConflict(
@@ -583,7 +584,7 @@ class RunLedger:
         elif appended_resources:
             predeclared_during_provisioning = (
                 event_type == "manifest_updated"
-                and lease_owner == "launcher"
+                and is_launcher_lease(lease_owner)
                 and candidate["state"] == "provisioning"
                 and all(item["status"] == "expected" for item in appended_resources)
             )
@@ -692,7 +693,7 @@ class RunLedger:
         now: datetime,
     ) -> None:
         """Require durable provider results before advancing project setup."""
-        if lease_owner != "launcher" or event_type != "project_lifecycle_state_changed":
+        if not is_launcher_lease(lease_owner) or event_type != "project_lifecycle_state_changed":
             raise LedgerConflict(
                 "project lifecycle transitions require the launcher transition operation"
             )
@@ -809,7 +810,7 @@ class RunLedger:
         now: datetime | None = None,
     ) -> LedgerSnapshot:
         """Append a current, identity-bound project budget verification receipt."""
-        if lease_owner != "launcher":
+        if not is_launcher_lease(lease_owner):
             raise LedgerConflict("per-run budget verification requires the launcher lease")
         at = now or self._clock()
         if observed_at.tzinfo is None or observed_at.utcoffset() is None:

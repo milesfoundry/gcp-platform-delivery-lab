@@ -162,6 +162,34 @@ def janitor_lease_principal(lease_owner: object) -> str | None:
     return match.group(1) if match else None
 
 
+LAUNCHER_ACQUISITION = re.compile(r"launcher:([0-9a-f]{32})")
+
+
+def launcher_lease_owner(acquisition_id: str) -> str:
+    """Build a unique launcher lease owner for one invocation acquisition.
+
+    The ``launcher`` prefix stays the authorization role; the suffix identifies
+    this invocation so a second concurrent process cannot reuse the first's
+    literal lease identity.
+    """
+    if (
+        not isinstance(acquisition_id, str)
+        or re.fullmatch(r"[0-9a-f]{32}", acquisition_id) is None
+    ):
+        raise ContractError("launcher acquisition id must be a 32-character hex value")
+    return f"launcher:{acquisition_id}"
+
+
+def is_launcher_lease(lease_owner: object) -> bool:
+    """Match the launcher authorization role for a bare role or acquisition owner."""
+    if lease_owner == "launcher":
+        return True
+    return (
+        isinstance(lease_owner, str)
+        and LAUNCHER_ACQUISITION.fullmatch(lease_owner) is not None
+    )
+
+
 def _mapping(value: object, field: str) -> dict:
     if not isinstance(value, dict):
         raise ContractError(f"{field} must be an object")
