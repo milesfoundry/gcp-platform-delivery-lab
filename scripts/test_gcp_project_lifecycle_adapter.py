@@ -462,6 +462,14 @@ class GCPProjectLifecycleAdapterTests(unittest.TestCase):
         self.assertEqual(identity.calls, [])
         self.assertIsNone(provider.authorize_actor("launcher", "create", PROJECT_TYPE))
         self.assertEqual(len(identity.calls), 1)
+        # A per-acquisition launcher lease keeps the authorization role while
+        # carrying a unique holder identity for concurrency fencing.
+        self.assertIsNone(
+            provider.authorize_actor(
+                "launcher:" + "a" * 32, "create", PROJECT_TYPE
+            )
+        )
+        self.assertEqual(len(identity.calls), 2)
 
     def test_named_project_reclaimer_lease_returns_verified_google_subject(self):
         identity = FakeIdentityTransport()

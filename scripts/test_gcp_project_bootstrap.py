@@ -6,7 +6,8 @@ import unittest
 from gcp_project_bootstrap import GCPProjectBootstrapper
 from gcp_project_lifecycle_adapter import BILLING_TYPE, PROJECT_TYPE, SERVICE_TYPE
 from recovery_controller import ProviderReceipt
-from run_ledger import RunLedger
+from run_contract import is_launcher_lease, launcher_lease_owner
+from run_ledger import LedgerConflict, RunLedger
 from test_run_contract import RUN_ID
 from test_run_ledger import FakeObjectStore, current_intent, prepare_control_bootstrap
 
@@ -54,7 +55,7 @@ class FakeProjectProvider:
         self.async_submitted = False
 
     def authorize_actor(self, lease_owner, action, resource_type):
-        if action == "create" and lease_owner != "launcher":
+        if action == "create" and not is_launcher_lease(lease_owner):
             raise AssertionError("create operation did not use launcher lease")
         return None
 
@@ -94,7 +95,15 @@ class GCPProjectBootstrapperTests(unittest.TestCase):
             owner="launcher",
             now=self.now,
         )
-        self.prepared = prepare_control_bootstrap(self.ledger, leased, self.now)
+        prepared = prepare_control_bootstrap(self.ledger, leased, self.now)
+        # Control verification completes before activation: hand the run back
+        # unleased so each launch invocation takes its own acquisition.
+        self.prepared = self.ledger.release_lease(
+            RUN_ID,
+            expected_generation=prepared.generation,
+            owner=prepared.metadata["lease"]["owner"],
+            now=self.now + timedelta(milliseconds=500),
+        )
         self.intent_sha256 = self.prepared.metadata["intent_sha256"]
         self.provider = FakeProjectProvider()
         self.finance = FakeFinancePreflight()
@@ -251,6 +260,93 @@ class GCPProjectBootstrapperTests(unittest.TestCase):
         self.assertEqual(result.status, "provider_operation_failed")
         self.assertEqual(result.snapshot.manifest["state"], "project_create_requested")
         self.assertEqual(len(self.provider.submit_calls), 0)
+
+    def test_repeated_acquire_for_same_acquisition_is_idempotent(self):
+        owner = launcher_lease_owner("c" * 32)
+        base = self.now + timedelta(seconds=2)
+        current = self.ledger.read(RUN_ID)
+        first = self.ledger.acquire_lease(
+            RUN_ID,
+            expected_generation=current.generation,
+            owner=owner,
+            now=base,
+            ttl=timedelta(minutes=1),
+        )
+        again = self.ledger.acquire_lease(
+            RUN_ID,
+            expected_generation=current.generation,
+            owner=owner,
+            now=base + timedelta(seconds=5),
+        )
+        self.assertEqual(again.generation, first.generation)
+        self.assertEqual(again.metadata["lease"]["owner"], owner)
+
+    def test_concurrent_second_launcher_is_refused_before_provider_work(self):
+        owner_a = launcher_lease_owner("a" * 32)
+        base = self.now + timedelta(seconds=2)
+        current = self.ledger.read(RUN_ID)
+        held = self.ledger.acquire_lease(
+            RUN_ID,
+            expected_generation=current.generation,
+            owner=owner_a,
+            now=base,
+            ttl=timedelta(minutes=5),
+        )
+        second = GCPProjectBootstrapper(
+            self.ledger,
+            self.provider,
+            self.finance,
+            clock=lambda: base + timedelta(seconds=1),
+            acquisition_id_factory=lambda: "b" * 32,
+        )
+        with self.assertRaisesRegex(LedgerConflict, "unexpired owner"):
+            second.run(
+                RUN_ID,
+                confirm_project_id=PROJECT,
+                confirm_intent_sha256=self.intent_sha256,
+            )
+        self.assertEqual(self.provider.submit_calls, [])
+        stored = self.ledger.read(RUN_ID)
+        self.assertEqual(stored.metadata["lease"]["owner"], owner_a)
+        self.assertEqual(stored.generation, held.generation)
+
+    def test_expired_launcher_cannot_release_or_advance_successor(self):
+        owner_a = launcher_lease_owner("a" * 32)
+        owner_b = launcher_lease_owner("b" * 32)
+        base = self.now + timedelta(seconds=2)
+        current = self.ledger.read(RUN_ID)
+        self.ledger.acquire_lease(
+            RUN_ID,
+            expected_generation=current.generation,
+            owner=owner_a,
+            now=base,
+            ttl=timedelta(minutes=1),
+        )
+        later = base + timedelta(minutes=2)
+        reclaimed = self.ledger.acquire_lease(
+            RUN_ID,
+            expected_generation=self.ledger.read(RUN_ID).generation,
+            owner=owner_b,
+            now=later,
+            ttl=timedelta(minutes=5),
+        )
+        self.assertEqual(reclaimed.metadata["lease"]["owner"], owner_b)
+        with self.assertRaisesRegex(LedgerConflict, "current lease owner"):
+            self.ledger.release_lease(
+                RUN_ID,
+                expected_generation=reclaimed.generation,
+                owner=owner_a,
+                now=later,
+            )
+        with self.assertRaisesRegex(LedgerConflict, "current lease owner"):
+            self.ledger.heartbeat(
+                RUN_ID,
+                expected_generation=reclaimed.generation,
+                owner=owner_a,
+                now=later,
+            )
+        stored = self.ledger.read(RUN_ID)
+        self.assertEqual(stored.metadata["lease"]["owner"], owner_b)
 
 
 if __name__ == "__main__":

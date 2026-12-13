@@ -21,7 +21,7 @@ from gcp_token_identity import (
     verify_access_token_principal,
 )
 from recovery_controller import ProviderReceipt
-from run_contract import retirement_lease_matches_principal
+from run_contract import is_launcher_lease, retirement_lease_matches_principal
 
 
 PROJECT_ID = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
@@ -126,7 +126,7 @@ class GCPProjectLifecycleAdapter:
         if resource_type not in {PROJECT_TYPE, BILLING_TYPE, SERVICE_TYPE}:
             return None
         if action == "create":
-            if lease_owner != "launcher":
+            if not is_launcher_lease(lease_owner):
                 raise ProjectLifecycleError(
                     "project creation, billing, and API enablement require the launcher lease"
                 )

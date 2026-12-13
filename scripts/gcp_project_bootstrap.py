@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Protocol
+import uuid
 
 from gcp_project_lifecycle_adapter import (
     BILLING_TYPE,
@@ -18,7 +19,7 @@ from gcp_project_lifecycle_adapter import (
     ProjectLifecycleError,
 )
 from recovery_controller import OperationExecution, RecoveryController
-from run_contract import MAX_OPERATION_ATTEMPTS
+from run_contract import MAX_OPERATION_ATTEMPTS, launcher_lease_owner
 from run_ledger import LedgerSnapshot, RunLedger
 
 
@@ -53,16 +54,21 @@ class GCPProjectBootstrapper:
         finance_preflight: FinancePreflight,
         *,
         clock=None,
+        acquisition_id_factory=None,
     ):
         if finance_preflight is None or not callable(
             getattr(finance_preflight, "verify", None)
         ) or not callable(getattr(finance_preflight, "verify_project_budget", None)):
             raise ValueError("a fresh GCP finance preflight is required")
+        factory = acquisition_id_factory or (lambda: uuid.uuid4().hex)
+        if not callable(factory):
+            raise ValueError("acquisition id factory must be callable")
         self.ledger = ledger
         self.provider = provider
         self.finance_preflight = finance_preflight
         self.controller = RecoveryController(ledger, provider, clock=clock)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self._acquisition_id_factory = factory
 
     def run(
         self,
@@ -87,10 +93,13 @@ class GCPProjectBootstrapper:
         }:
             raise ProjectBootstrapError("run is not in a project activation state")
 
+        # One acquisition identity per invocation: two concurrent launchers no
+        # longer share the literal "launcher" owner and silently interleave.
+        owner = launcher_lease_owner(self._acquisition_id_factory())
         snapshot = self.ledger.acquire_lease(
             run_id,
             expected_generation=snapshot.generation,
-            owner="launcher",
+            owner=owner,
             now=self.clock(),
             ttl=timedelta(minutes=5),
         )
@@ -102,7 +111,7 @@ class GCPProjectBootstrapper:
             while True:
                 state = snapshot.manifest["state"]
                 if state == "prepared":
-                    snapshot = self._heartbeat(snapshot)
+                    snapshot = self._heartbeat(snapshot, owner)
                     project = self.provider.inspect_resource(
                         PROJECT_TYPE,
                         f"projects/{snapshot.manifest['scope']['project_id']}",
@@ -114,7 +123,7 @@ class GCPProjectBootstrapper:
                     snapshot = self.ledger.advance_project_lifecycle(
                         run_id,
                         expected_generation=snapshot.generation,
-                        lease_owner="launcher",
+                        lease_owner=owner,
                         state="project_create_requested",
                         now=self.clock(),
                     )
@@ -123,6 +132,7 @@ class GCPProjectBootstrapper:
                 if state == "project_create_requested":
                     execution = self._execute(
                         snapshot,
+                        owner=owner,
                         action="create",
                         resource_type=PROJECT_TYPE,
                         resource_id=f"projects/{snapshot.manifest['scope']['project_id']}",
@@ -145,7 +155,7 @@ class GCPProjectBootstrapper:
                     snapshot = self.ledger.advance_project_lifecycle(
                         run_id,
                         expected_generation=snapshot.generation,
-                        lease_owner="launcher",
+                        lease_owner=owner,
                         state="project_created",
                         now=self.clock(),
                     )
@@ -155,7 +165,7 @@ class GCPProjectBootstrapper:
                     snapshot = self.ledger.advance_project_lifecycle(
                         run_id,
                         expected_generation=snapshot.generation,
-                        lease_owner="launcher",
+                        lease_owner=owner,
                         state="billing_link_requested",
                         now=self.clock(),
                     )
@@ -165,6 +175,7 @@ class GCPProjectBootstrapper:
                     project_id = snapshot.manifest["scope"]["project_id"]
                     execution = self._execute(
                         snapshot,
+                        owner=owner,
                         action="create",
                         resource_type=BILLING_TYPE,
                         resource_id=f"projects/{project_id}",
@@ -186,7 +197,7 @@ class GCPProjectBootstrapper:
                     snapshot = self.ledger.advance_project_lifecycle(
                         run_id,
                         expected_generation=snapshot.generation,
-                        lease_owner="launcher",
+                        lease_owner=owner,
                         state="project_linked",
                         now=self.clock(),
                     )
@@ -196,7 +207,7 @@ class GCPProjectBootstrapper:
                     snapshot = self.ledger.advance_project_lifecycle(
                         run_id,
                         expected_generation=snapshot.generation,
-                        lease_owner="launcher",
+                        lease_owner=owner,
                         state="budget_verification",
                         now=self.clock(),
                     )
@@ -213,14 +224,14 @@ class GCPProjectBootstrapper:
                     snapshot = self.ledger.record_budget_verification(
                         run_id,
                         expected_generation=snapshot.generation,
-                        lease_owner="launcher",
+                        lease_owner=owner,
                         **proof,
                         now=self.clock(),
                     )
                     snapshot = self.ledger.advance_project_lifecycle(
                         run_id,
                         expected_generation=snapshot.generation,
-                        lease_owner="launcher",
+                        lease_owner=owner,
                         state="api_enablement",
                         now=self.clock(),
                     )
@@ -236,6 +247,7 @@ class GCPProjectBootstrapper:
                         continue
                     execution = self._execute(
                         snapshot,
+                        owner=owner,
                         action="create",
                         resource_type=SERVICE_TYPE,
                         resource_id=resource_id,
@@ -254,7 +266,7 @@ class GCPProjectBootstrapper:
                 snapshot = self.ledger.advance_project_lifecycle(
                     run_id,
                     expected_generation=snapshot.generation,
-                    lease_owner="launcher",
+                    lease_owner=owner,
                     state="provisioning",
                     now=self.clock(),
                 )
@@ -262,12 +274,14 @@ class GCPProjectBootstrapper:
                     snapshot, "ready_for_workload_provisioning", last_operation
                 )
         finally:
+            # Release only this invocation's acquisition. A successor that has
+            # reclaimed the expired lease keeps it; this caller cannot release it.
             latest = self.ledger.read(run_id)
-            if latest.metadata["lease"]["owner"] == "launcher":
+            if latest.metadata["lease"]["owner"] == owner:
                 self.ledger.release_lease(
                     run_id,
                     expected_generation=latest.generation,
-                    owner="launcher",
+                    owner=owner,
                     now=self.clock(),
                 )
 
@@ -275,6 +289,7 @@ class GCPProjectBootstrapper:
         self,
         snapshot: LedgerSnapshot,
         *,
+        owner: str,
         action: str,
         resource_type: str,
         resource_id: str,
@@ -307,11 +322,11 @@ class GCPProjectBootstrapper:
                 attempt = latest["attempt"] + 1
         if attempt > MAX_OPERATION_ATTEMPTS:
             return ProjectBootstrapResult(snapshot, "provider_attempt_limit_reached")
-        snapshot = self._heartbeat(snapshot)
+        snapshot = self._heartbeat(snapshot, owner)
         try:
             return self.controller.execute(
                 snapshot.run_id,
-                lease_owner="launcher",
+                lease_owner=owner,
                 attempt=attempt,
                 action=action,
                 resource_type=resource_type,
@@ -324,11 +339,11 @@ class GCPProjectBootstrapper:
             latest = self.ledger.read(snapshot.run_id)
             return ProjectBootstrapResult(latest, "provider_response_uncertain")
 
-    def _heartbeat(self, snapshot: LedgerSnapshot) -> LedgerSnapshot:
+    def _heartbeat(self, snapshot: LedgerSnapshot, owner: str) -> LedgerSnapshot:
         return self.ledger.heartbeat(
             snapshot.run_id,
             expected_generation=snapshot.generation,
-            owner="launcher",
+            owner=owner,
             now=self.clock(),
             ttl=timedelta(minutes=5),
         )
