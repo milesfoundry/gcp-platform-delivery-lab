@@ -7,7 +7,7 @@ from gcp_project_bootstrap import GCPProjectBootstrapper
 from gcp_project_lifecycle_adapter import BILLING_TYPE, PROJECT_TYPE, SERVICE_TYPE
 from recovery_controller import ProviderReceipt
 from run_contract import is_launcher_lease, launcher_lease_owner
-from run_ledger import LedgerConflict, RunLedger
+from run_ledger import LeaseBusy, LedgerConflict, RunLedger
 from test_run_contract import RUN_ID
 from test_run_ledger import FakeObjectStore, current_intent, prepare_control_bootstrap
 
@@ -280,6 +280,52 @@ class GCPProjectBootstrapperTests(unittest.TestCase):
         )
         self.assertEqual(again.generation, first.generation)
         self.assertEqual(again.metadata["lease"]["owner"], owner)
+
+    def test_actual_launcher_holds_exclusive_lease_during_finance_check(self):
+        second_finance = FakeFinancePreflight()
+        second = GCPProjectBootstrapper(
+            self.ledger, self.provider, second_finance,
+            clock=self.bootstrapper.clock,
+        )
+        original_verify = self.finance.verify
+
+        def interleave(manifest, *, observed_at):
+            original_verify(manifest, observed_at=observed_at)
+            held = self.ledger.read(RUN_ID)
+            with self.assertRaises(LeaseBusy):
+                second.run(
+                    RUN_ID, confirm_project_id=PROJECT,
+                    confirm_intent_sha256=self.intent_sha256,
+                )
+            self.assertEqual(self.ledger.read(RUN_ID).generation, held.generation)
+
+        self.finance.verify = interleave
+        result = self.run_bootstrap()
+        self.assertEqual(result.status, "ready_for_workload_provisioning")
+        self.assertEqual(second_finance.calls, [])
+
+    def test_actual_expired_launcher_finally_preserves_successor(self):
+        now = [self.now + timedelta(seconds=1)]
+        self.bootstrapper.clock = lambda: now[0]
+        self.bootstrapper.controller.clock = lambda: now[0]
+        successor = launcher_lease_owner("e" * 32)
+        saved = {}
+
+        def reclaim(manifest, *, observed_at):
+            now[0] += timedelta(minutes=6)
+            latest = self.ledger.read(RUN_ID)
+            saved["lease"] = self.ledger.acquire_lease(
+                RUN_ID, expected_generation=latest.generation,
+                owner=successor, now=now[0], ttl=timedelta(minutes=5),
+            )
+
+        self.finance.verify = reclaim
+        with self.assertRaises(LedgerConflict):
+            self.run_bootstrap()
+        stored = self.ledger.read(RUN_ID)
+        self.assertEqual(stored.metadata["lease"]["owner"], successor)
+        self.assertEqual(stored.generation, saved["lease"].generation)
+        self.assertEqual(self.provider.submit_calls, [])
 
     def test_concurrent_second_launcher_is_refused_before_provider_work(self):
         owner_a = launcher_lease_owner("a" * 32)
